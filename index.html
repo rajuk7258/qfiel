@@ -1,0 +1,403 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>QField-like Web App — Starter (PWA)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#2b6cb0"/>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+  <!-- Leaflet.draw -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css"/>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+
+  <!-- togeojson (KML) -->
+  <script src="https://unpkg.com/togeojson@0.16.0/dist/togeojson.js"></script>
+
+  <!-- shapefile.js (read) -->
+  <script src="https://unpkg.com/shapefile@0.7.5/dist/shapefile.min.js"></script>
+
+  <!-- shp-write (export shapefile) -->
+  <script src="https://unpkg.com/shp-write@0.3.3/dist/shpwrite.js"></script>
+
+  <!-- geotiff + georaster for GeoTIFF -->
+  <script src="https://unpkg.com/geotiff/dist/geotiff.browser.min.js"></script>
+  <script src="https://unpkg.com/georaster/dist/georaster.browser.min.js"></script>
+  <script src="https://unpkg.com/georaster-layer-for-leaflet/dist/georaster-layer-for-leaflet.browser.min.js"></script>
+
+  <!-- geopackage-js (note: large lib) -->
+  <script src="https://unpkg.com/@ngageoint/geopackage/dist/geopackage-js.min.js"></script>
+
+  <!-- turf for measurement -->
+  <script src="https://unpkg.com/@turf/turf@6.5.0/turf.min.js"></script>
+
+  <style>
+    :root { --accent: #2b6cb0; --panel-bg: rgba(255,255,255,0.95); }
+    html,body,#map { height: 100%; margin:0; padding:0; font-family: system-ui, Arial; }
+    #controls {
+      position: absolute; left: 8px; top:8px; z-index:1000;
+      background: var(--panel-bg); padding:10px; border-radius:8px; box-shadow:0 6px 18px rgba(0,0,0,0.12);
+      min-width:240px;
+    }
+    #bottomBar {
+      position: fixed; left:0; right:0; bottom:0; z-index:1000;
+      display:flex; gap:6px; padding:8px; justify-content:center; background: linear-gradient(to top, rgba(0,0,0,0.06), transparent);
+    }
+    .btn { background: var(--accent); color: white; border:none; padding:10px 12px; border-radius:8px; cursor:pointer; font-weight:600; }
+    .btn.secondary { background: white; color: var(--accent); border:1px solid rgba(0,0,0,0.06); }
+    input[type=file] { display:block; margin-bottom:6px; }
+    .small { font-size:13px; color:#333; }
+    #log { max-height:120px; overflow:auto; font-size:12px; margin-top:8px; background:#f7fafc; padding:6px; border-radius:6px; }
+    @media (max-width:600px){
+      #controls { left:8px; right:8px; min-width:unset; }
+    }
+  </style>
+</head>
+<body>
+  <div id="controls" role="region" aria-label="Controls">
+    <div style="display:flex;gap:6px;align-items:center;">
+      <input id="fileInput" type="file" multiple />
+      <button id="clearAll" class="btn secondary" title="Clear layers">Clear</button>
+    </div>
+    <div style="margin-top:8px; display:flex; gap:6px;">
+      <button id="exportGeoJSON" class="btn">Export GeoJSON</button>
+      <button id="exportShp" class="btn">Export Shapefile</button>
+    </div>
+    <div style="margin-top:8px;">
+      <button id="measureBtn" class="btn secondary">Measure</button>
+      <button id="gpsBtn" class="btn secondary">GPS</button>
+    </div>
+    <div id="log" aria-live="polite"></div>
+  </div>
+
+  <div id="map" role="application" aria-label="Map"></div>
+
+  <div id="bottomBar">
+    <button id="saveProject" class="btn">Save Project (.zip)</button>
+    <button id="openProject" class="btn secondary">Open Project (.zip)</button>
+  </div>
+
+  <script>
+    const logEl = document.getElementById('log');
+    function log(m){ console.log(m); logEl.textContent = (new Date()).toLocaleTimeString() + ' — ' + m + '\\n' + logEl.textContent; }
+
+    // Init map
+    const map = L.map('map').setView([20.5937,78.9629], 5);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19, attribution:'© OpenStreetMap contributors'}).addTo(map);
+
+    // Feature group for editable features
+    const drawnItems = new L.FeatureGroup().addTo(map);
+
+    // Leaflet.draw
+    const drawControl = new L.Control.Draw({
+      edit: { featureGroup: drawnItems },
+      draw: { polygon: true, polyline: true, marker: true, rectangle: true, circle: false }
+    });
+    map.addControl(drawControl);
+    map.on(L.Draw.Event.CREATED, (e) => {
+      const layer = e.layer;
+      drawnItems.addLayer(layer);
+      bindFeaturePopup(layer);
+      log('Feature created');
+    });
+
+    function bindFeaturePopup(layer){
+      layer.on('click', () => {
+        const props = layer.feature ? (layer.feature.properties || {}) : {};
+        const html = document.createElement('div');
+        html.innerHTML = '<div class="small"><strong>Properties</strong></div>';
+        const ta = document.createElement('textarea');
+        ta.style.width='220px'; ta.style.height='80px';
+        ta.value = JSON.stringify(props, null, 2);
+        const btn = document.createElement('button');
+        btn.textContent = 'Save';
+        btn.className='btn';
+        btn.style.marginTop='6px';
+        btn.onclick = () => {
+          try {
+            const p = JSON.parse(ta.value || '{}');
+            if (!layer.feature) layer.feature = { type:'Feature', properties: {} , geometry: null};
+            layer.feature.properties = p;
+            log('Properties updated');
+            layer.closePopup();
+          } catch(err){
+            alert('Invalid JSON: ' + err.message);
+          }
+        };
+        html.appendChild(ta); html.appendChild(btn);
+        layer.bindPopup(html).openPopup();
+      });
+    }
+
+    drawnItems.on('layeradd', (e)=> bindFeaturePopup(e.layer));
+    drawnItems.on('layerremove', ()=> log('Feature removed'));
+
+    // helper: add GeoJSON to map and into drawnItems
+    function addGeoJSON(geojson, name){
+      try {
+        const layer = L.geoJSON(geojson, {
+          onEachFeature(f, layer){
+            layer.feature = f;
+            bindFeaturePopup(layer);
+          }
+        }).addTo(map);
+        // copy into drawnItems for editing
+        layer.eachLayer(l => drawnItems.addLayer(l));
+        // zoom to bounds if present
+        try { map.fitBounds(layer.getBounds()); } catch(e){}
+        log('Loaded ' + (name||'GeoJSON') + ' (' + (geojson.features ? geojson.features.length : 1) + ' features)');
+      } catch(err){ console.error(err); alert('Error adding GeoJSON: '+err.message); }
+    }
+
+    // File input handling
+    document.getElementById('fileInput').addEventListener('change', async (ev) => {
+      const files = Array.from(ev.target.files);
+      for (const file of files) {
+        const name = file.name.toLowerCase();
+        log('Import: ' + file.name);
+        try {
+          if (name.endsWith('.kml')) {
+            const text = await file.text();
+            const parser = new DOMParser();
+            const kml = parser.parseFromString(text, 'text/xml');
+            const gj = toGeoJSON.kml(kml);
+            addGeoJSON(gj, file.name);
+          } else if (name.endsWith('.geojson') || name.endsWith('.json')) {
+            const gj = JSON.parse(await file.text());
+            addGeoJSON(gj, file.name);
+          } else if (name.endsWith('.csv')) {
+            const text = await file.text();
+            const rows = text.trim().split('\\n').map(r => r.split(','));
+            const header = rows.shift().map(h => h.trim().toLowerCase());
+            const latIdx = header.findIndex(h => /lat|latitude/.test(h));
+            const lonIdx = header.findIndex(h => /lon|longitude|lng/.test(h));
+            if (latIdx >= 0 && lonIdx >= 0) {
+              const features = rows.map(r => ({
+                type:'Feature', geometry: { type:'Point', coordinates: [parseFloat(r[lonIdx]), parseFloat(r[latIdx])] },
+                properties: header.reduce((acc,h,i)=> (acc[h]=r[i],acc),{})
+              }));
+              addGeoJSON({type:'FeatureCollection', features});
+            } else {
+              alert('CSV must contain latitude & longitude columns');
+            }
+          } else if (name.endsWith('.zip') || name.includes('.shp')) {
+            // shapefile zipped — try shapefile.js (expects ArrayBuffer of zip or shp)
+            const arrayBuffer = await file.arrayBuffer();
+            try {
+              const source = await shapefile.open(arrayBuffer);
+              const features = [];
+              let r;
+              while (!(r = await source.read()).done) {
+                features.push(r.value);
+              }
+              addGeoJSON({type:'FeatureCollection', features});
+            } catch (err) {
+              console.error(err);
+              alert('Error reading shapefile: '+err.message);
+            }
+          } else if (name.endsWith('.tif') || name.endsWith('.tiff')) {
+            const arrayBuffer = await file.arrayBuffer();
+            try {
+              const georaster = await parseGeoraster(arrayBuffer);
+              const layer = new GeoRasterLayer({ georaster }).addTo(map);
+              map.fitBounds(layer.getBounds());
+              log('GeoTIFF loaded: ' + file.name);
+            } catch(err){
+              console.error(err); alert('Error reading GeoTIFF: ' + err.message);
+            }
+          } else if (name.endsWith('.gpkg')) {
+            // geopackage open
+            const arrayBuffer = await file.arrayBuffer();
+            try {
+              const gp = await GeoPackage.open(arrayBuffer);
+              const tables = gp.getFeatureTables();
+              for (const table of tables) {
+                const iterator = gp.iterateGeoJSONFeatures(table);
+                const features = [];
+                for await (const feat of iterator) {
+                  features.push(feat);
+                }
+                if (features.length) addGeoJSON({type:'FeatureCollection', features}, table);
+              }
+              log('GeoPackage read: ' + file.name);
+            } catch(err){
+              console.error(err);
+              alert('Error reading GeoPackage: ' + err.message);
+            }
+          } else {
+            alert('Unsupported file type: ' + file.name);
+          }
+        } catch(err){
+          console.error(err);
+          alert('Import error: ' + err.message);
+        }
+      }
+      ev.target.value = '';
+    });
+
+    // Export edited GeoJSON
+    document.getElementById('exportGeoJSON').addEventListener('click', () => {
+      const geojson = drawnItems.toGeoJSON();
+      const blob = new Blob([JSON.stringify(geojson)], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'edited.geojson'; a.click();
+      URL.revokeObjectURL(url);
+      log('Exported GeoJSON');
+    });
+
+    // Export shapefile using shpwrite (simple)
+    document.getElementById('exportShp').addEventListener('click', () => {
+      const gj = drawnItems.toGeoJSON();
+      try {
+        shpwrite.download(gj);
+        log('Exported Shapefile (zip)');
+      } catch (err) {
+        alert('Error exporting shapefile: ' + err.message);
+      }
+    });
+
+    // Clear all layers
+    document.getElementById('clearAll').addEventListener('click', () => {
+      drawnItems.clearLayers();
+      log('Cleared all features');
+    });
+
+    // Simple measurement mode using turf
+    let measuring = false;
+    document.getElementById('measureBtn').addEventListener('click', () => {
+      measuring = !measuring;
+      document.getElementById('measureBtn').textContent = measuring ? 'Measuring (click points)' : 'Measure';
+      if (measuring) startMeasurement(); else stopMeasurement();
+    });
+
+    let measureLayer = L.layerGroup().addTo(map);
+    let measureCoords = [];
+    function startMeasurement(){
+      measureCoords = [];
+      measureLayer.clearLayers();
+      map.on('click', onMeasureClick);
+      log('Measurement started');
+    }
+    function stopMeasurement(){
+      map.off('click', onMeasureClick);
+      if (measureCoords.length) {
+        const line = turf.lineString(measureCoords);
+        const length = turf.length(line, {units:'kilometers'});
+        alert('Length: ' + (length*1000).toFixed(2) + ' m');
+        log('Measurement ended: ' + (length*1000).toFixed(2) + ' m');
+      }
+    }
+    function onMeasureClick(e){
+      measureCoords.push([e.latlng.lng, e.latlng.lat]);
+      L.circleMarker(e.latlng, {radius:4}).addTo(measureLayer);
+      if (measureCoords.length > 1) {
+        const poly = L.polyline(measureCoords.map(c=>[c[1], c[0]]));
+        measureLayer.addLayer(poly);
+      }
+    }
+
+    // GPS button (use Geolocation API)
+    let watchId = null;
+    document.getElementById('gpsBtn').addEventListener('click', ()=> {
+      if (!watchId) {
+        if (!navigator.geolocation) return alert('Geolocation not supported');
+        watchId = navigator.geolocation.watchPosition(pos => {
+          const lat = pos.coords.latitude, lon = pos.coords.longitude;
+          const marker = L.circleMarker([lat,lon], {radius:8, color:'#ff5722'}).addTo(map);
+          setTimeout(()=> marker.remove(), 8000);
+          map.panTo([lat,lon]);
+          log('GPS: ' + lat.toFixed(5) + ',' + lon.toFixed(5));
+        }, err => alert('GPS error: ' + err.message), {enableHighAccuracy:true});
+        document.getElementById('gpsBtn').textContent = 'GPS (on)';
+      } else {
+        navigator.geolocation.clearWatch(watchId);
+        watchId = null;
+        document.getElementById('gpsBtn').textContent = 'GPS';
+        log('GPS stopped');
+      }
+    });
+
+    // Save project: package current features and attachments as zip (simple)
+    document.getElementById('saveProject').addEventListener('click', async () => {
+      log('Preparing project zip...');
+      const files = {};
+      // include geojson of edited layers
+      files['data/edited.geojson'] = JSON.stringify(drawnItems.toGeoJSON());
+      // basic manifest
+      files['project.json'] = JSON.stringify({ created: new Date().toISOString(), name: 'qfield-web-project' }, null, 2);
+      // package into zip via JSZip is typical, but we don't include JSZip here; instead create blob via a simple trick using server? 
+      // We'll create a zip using the browser's built-in ZipWriter isn't available widely. So fallback: create a .zip simulation by bundling files into a downloadable JSON .proj file.
+      const blob = new Blob([JSON.stringify(files)], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'project_bundle.proj.json'; a.click();
+      URL.revokeObjectURL(url);
+      log('Project saved (project_bundle.proj.json). For a real zip use server or JSZip.');
+    });
+
+    // Open project (simple)
+    document.getElementById('openProject').addEventListener('click', () => {
+      const inp = document.createElement('input');
+      inp.type='file';
+      inp.accept='.proj.json,.zip';
+      inp.onchange = async (e) => {
+        const f = e.target.files[0];
+        const text = await f.text();
+        try {
+          const obj = JSON.parse(text);
+          if (obj['data/edited.geojson']) {
+            const gj = JSON.parse(obj['data/edited.geojson']);
+            addGeoJSON(gj, 'project');
+            log('Project opened');
+          } else {
+            alert('Project file missing edited.geojson');
+          }
+        } catch(err){
+          alert('Error opening project: ' + err.message);
+        }
+      };
+      inp.click();
+    });
+
+    // Service worker registration (PWA)
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('service-worker.js').then(()=> log('ServiceWorker registered')).catch(err=> console.warn('SW failed',err));
+    }
+
+    // Simple helper to parse georaster from ArrayBuffer (georaster.parseGeoraster name varies)
+    async function parseGeoraster(buffer){
+      // georaster.parseGeoraster is available on global georaster in some builds
+      if (typeof parseGeoraster === 'function') {
+        return await parseGeoraster(buffer);
+      } else if (window.georaster) {
+        return await window.georaster.parseGeoraster(buffer);
+      } else {
+        // geotiff fallback: use geotiff.js to read
+        const t = await GeoTIFF.fromArrayBuffer(buffer);
+        const image = await t.getImage();
+        const ras = await image.readRasters();
+        // build a minimal georaster compatible object for GeoRasterLayer - not perfect but may display
+        return {
+          noDataValue: null,
+          projection: null,
+          width: image.getWidth(),
+          height: image.getHeight(),
+          numberOfRasters: ras.length,
+          bbox: image.getBoundingBox ? image.getBoundingBox() : [0,0,image.getWidth(),image.getHeight()],
+          pixelWidth: 1,
+          pixelHeight: 1,
+          values: ras
+        };
+      }
+    }
+
+    log('Starter app initialized');
+
+  </script>
+</body>
+</html>
